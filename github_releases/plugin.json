@@ -1,5 +1,6 @@
 {
   "tesserae_compat": "1.x",
+  "tesserae_min": "0.463.0",
   "name": "GitHub, Releases",
   "version": "0.1.3",
   "kind": "widget",
@@ -13,6 +14,14 @@
     ]
   },
   "cell_options": [
+    {
+      "name": "account",
+      "type": "select",
+      "label": "Account",
+      "default": "",
+      "choices_from": "account",
+      "help": "Connected GitHub App or account from GitHub Core. Blank uses the default account, or public access if none is connected."
+    },
     {
       "name": "repos",
       "type": "textarea",
@@ -33,6 +42,7 @@
     "needs_network": true
   },
   "requires": [
-    "network:api.github.com"
+    "network:api.github.com",
+    "plugin:github_core"
   ]
 }
