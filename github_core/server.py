@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import functools
 import gzip
 import json
 import os
@@ -93,6 +94,12 @@ _REFRESH_LOCKS_GUARD = threading.Lock()
 _REFRESH_LOCKS: dict[str, threading.Lock] = {}
 
 _PENDING_STATES_LOCK = threading.Lock()
+
+# Held from the read to the write of every change to accounts.json, so two changes
+# never start from the same copy and drop each other's (a rotated refresh token is
+# single-use: losing one leaves the account broken until it is authorized again).
+# Network calls are made outside it. Re-entrant because a change may call another.
+_STORE_LOCK = threading.RLock()
 _PENDING_STATES: dict[str, dict[str, Any]] = {}
 
 
@@ -225,9 +232,9 @@ def _data_dir() -> Path:
 
 
 def _secret_box() -> Any:
-    if not has_app_context():
-        return None
-    box = current_app.config.get("SECRET_BOX")
+    """The server's SecretBox. Raises when there is none: without it a token would be
+    written to disk as it is, or its ciphertext sent to GitHub as the token."""
+    box = current_app.config.get("SECRET_BOX") if has_app_context() else None
     if SecretBox is not None and isinstance(box, SecretBox):
         return box
     if box is not None and hasattr(box, "wrap") and hasattr(box, "unwrap"):
@@ -239,8 +246,6 @@ def _wrap_secret(plaintext: str, box: Any = None) -> str:
     if not plaintext:
         return ""
     resolved = box if box is not None else _secret_box()
-    if resolved is None:
-        return plaintext
     return str(resolved.wrap(plaintext))
 
 
@@ -248,8 +253,6 @@ def _unwrap_secret(stored: str, box: Any = None) -> str:
     if not stored:
         return ""
     resolved = box if box is not None else _secret_box()
-    if resolved is None:
-        return stored
     return str(resolved.unwrap(stored))
 
 
@@ -259,18 +262,25 @@ def _store_path(data_dir: Path | None = None) -> Path:
 
 def _load_raw(data_dir: Path | None = None) -> dict[str, Any]:
     path = _store_path(data_dir)
+    empty: dict[str, Any] = {
+        "version": _SCHEMA_VERSION,
+        "legacy_imported": False,
+        "apps": [],
+        "accounts": [],
+    }
     if not path.exists():
-        return {"version": _SCHEMA_VERSION, "apps": [], "accounts": []}
+        return empty
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
-        return {"version": _SCHEMA_VERSION, "apps": [], "accounts": []}
+        return empty
     if not isinstance(data, dict):
-        return {"version": _SCHEMA_VERSION, "apps": [], "accounts": []}
+        return empty
     apps = data.get("apps")
     accounts = data.get("accounts")
     return {
         "version": _SCHEMA_VERSION,
+        "legacy_imported": data.get("legacy_imported") is True,
         "apps": [a for a in apps if isinstance(a, dict)] if isinstance(apps, list) else [],
         "accounts": [a for a in accounts if isinstance(a, dict)]
         if isinstance(accounts, list)
@@ -283,12 +293,67 @@ def _save_raw(data: dict[str, Any], data_dir: Path | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "version": _SCHEMA_VERSION,
+        "legacy_imported": data.get("legacy_imported") is True,
         "apps": data.get("apps", []),
         "accounts": data.get("accounts", []),
     }
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    # Owner-only from the moment it exists: the file holds encrypted credentials.
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(payload, indent=2))
+    with contextlib.suppress(OSError):
+        os.chmod(tmp, 0o600)
     tmp.replace(path)
+
+
+def _store_change(fn: Any) -> Any:
+    """Run ``fn`` holding the store lock. For changes that make no network call."""
+
+    @functools.wraps(fn)
+    def locked(*args: Any, **kwargs: Any) -> Any:
+        with _STORE_LOCK:
+            return fn(*args, **kwargs)
+
+    return locked
+
+
+def _import_legacy_token(data_dir: Path | None = None) -> None:
+    """Move the token GitHub Core used to keep in Settings into the store, once, as
+    an ordinary PAT account that can be renamed, replaced or deleted.
+
+    Before accounts there was one token and one username in Settings. Those fields
+    are gone, so the token would otherwise stay in use with no way to edit it.
+    ``legacy_imported`` records that this ran: deleting the account afterwards
+    does not bring the token back.
+    """
+    if _load_raw(data_dir)["legacy_imported"]:
+        return
+    legacy = _legacy_settings()
+    if not legacy.get("token"):
+        return
+    box = _secret_box()
+    with _STORE_LOCK:
+        data = _load_raw(data_dir)
+        if data["legacy_imported"]:
+            return
+        now = _now_iso()
+        data["accounts"].append(
+            {
+                "id": _unique_id(data["accounts"], "settings-token"),
+                "name": "Token from Settings",
+                "auth_type": "pat",
+                "account_type": "User",
+                "pat_secret": _wrap_secret(legacy["token"], box),
+                "username": legacy.get("username") or "",
+                "created_at": now,
+                "updated_at": now,
+                "last_tested_at": None,
+                "last_error": None,
+            }
+        )
+        data["legacy_imported"] = True
+        _save_raw(data, data_dir)
 
 
 def _legacy_settings() -> dict[str, Any]:
@@ -316,8 +381,8 @@ def _legacy_settings() -> dict[str, Any]:
     return {"token": token, "username": username}
 
 
-def _public_base_url() -> str:
-    """Resolve the browser-reachable base URL of this Tesserae instance."""
+def _configured_public_url() -> str:
+    """The Public URL setting, or "" when it is not set."""
     if has_app_context():
         store = current_app.config.get("SETTINGS_STORE")
         if store is not None:
@@ -326,10 +391,47 @@ def _public_base_url() -> str:
                 pub = str(app_sec.get("public_url") or "").strip().rstrip("/")
                 if pub.startswith(("http://", "https://")):
                     return pub
+    return ""
+
+
+def _public_base_url() -> str:
+    """Resolve the browser-reachable base URL of this Tesserae instance."""
+    pub = _configured_public_url()
+    if pub:
+        return pub
     try:
         return request.url_root.rstrip("/")
     except RuntimeError:
         return "http://localhost:5000"
+
+
+def _external_url(endpoint: str, **values: Any) -> str:
+    """The address GitHub sends a browser back to for ``endpoint``.
+
+    The path comes from ``url_for``, so it follows wherever the server mounts this
+    page. With a Public URL set, the path goes under it without the prefix of the
+    request that asked (a Home Assistant ingress path belongs to that session, not
+    to the Public URL). Without one, it is the address of the current request,
+    prefix included.
+    """
+    path = url_for(endpoint, **values)
+    pub = _configured_public_url()
+    if pub:
+        root = request.script_root.rstrip("/")
+        if root and path.startswith(root + "/"):
+            path = path[len(root) :]
+        return pub + path
+    return request.host_url.rstrip("/") + path
+
+
+def github_return_urls() -> dict[str, str]:
+    """Every address a GitHub App created here is told to send browsers back to."""
+    return {
+        "home_url": _public_base_url(),
+        "callback_url": _external_url("github_core_admin.oauth_callback_route"),
+        "setup_url": _external_url("github_core_admin.app_installed_route"),
+        "redirect_url": _external_url("github_core_admin.manifest_callback_route"),
+    }
 
 
 # ----- GitHub App JWT (RS256 via cryptography) -----------------------
@@ -575,16 +677,16 @@ def _get_app_secrets(app_ref: str, *, data_dir: Path | None = None) -> dict[str,
     }
 
 
-def build_app_manifest(name: str, base_url: str) -> dict[str, Any]:
-    """Build the GitHub App Manifest JSON for 1-click app creation."""
-    clean_base = base_url.rstrip("/")
+def build_app_manifest(name: str, urls: dict[str, str]) -> dict[str, Any]:
+    """Build the GitHub App Manifest JSON for 1-click app creation. ``urls`` is
+    ``github_return_urls()``: GitHub keeps these addresses with the app."""
     clean_name = (name or "").strip() or "Tesserae GitHub"
     return {
         "name": clean_name[:34],
-        "url": clean_base,
-        "callback_urls": [f"{clean_base}/plugins/github_core/oauth/callback"],
-        "setup_url": f"{clean_base}/plugins/github_core/apps/installed",
-        "redirect_url": f"{clean_base}/plugins/github_core/apps/manifest/callback",
+        "url": urls["home_url"],
+        "callback_urls": [urls["callback_url"]],
+        "setup_url": urls["setup_url"],
+        "redirect_url": urls["redirect_url"],
         "request_oauth_on_install": True,
         "setup_on_update": True,
         "public": False,
@@ -600,6 +702,7 @@ def build_app_manifest(name: str, base_url: str) -> dict[str, Any]:
     }
 
 
+@_store_change
 def _upsert_app(
     *,
     name: str,
@@ -808,7 +911,8 @@ def create_apps_manual_batch(
     return {"created": created, "errors": errors}
 
 
-def update_app(
+@_store_change
+def _update_app_record(
     app_ref: str,
     *,
     name: str | None = None,
@@ -818,7 +922,8 @@ def update_app(
     client_secret: str | None = None,
     data_dir: Path | None = None,
 ) -> dict[str, Any] | None:
-    """Update a registered GitHub App's name, ID, OAuth credentials, or PEM key."""
+    """Save the edited fields of an app. Returns None when there is no such app,
+    else what to probe GitHub with when the credentials changed."""
     box = _secret_box()
     data = _load_raw(data_dir)
     record = next((a for a in data["apps"] if str(a.get("id") or "") == app_ref), None)
@@ -864,19 +969,12 @@ def update_app(
         record["pem_secret"] = _wrap_secret(new_pem, box)
         creds_changed = True
 
+    effective_pem = ""
     if creds_changed:
         effective_pem = new_pem
         if not effective_pem:
             with contextlib.suppress(SecretBoxError):
                 effective_pem = _unwrap_secret(str(record.get("pem_secret") or ""), box)
-        if effective_pem:
-            meta = _probe_app_metadata(str(record.get("app_id") or ""), effective_pem)
-            if meta["slug"]:
-                record["slug"] = meta["slug"]
-            if meta["html_url"]:
-                record["html_url"] = meta["html_url"]
-            if meta["owner"]:
-                record["owner"] = meta["owner"]
         with _INSTALL_TOKEN_LOCK:
             for key in [k for k in _INSTALL_TOKEN_CACHE if k[0] == app_ref]:
                 _INSTALL_TOKEN_CACHE.pop(key, None)
@@ -884,8 +982,57 @@ def update_app(
     record["updated_at"] = _now_iso()
     record["last_error"] = None
     _save_raw(data, data_dir)
-    count = sum(1 for acc in data["accounts"] if str(acc.get("app_ref") or "") == app_ref)
-    return _app_public(record, box, account_count=count)
+    return {
+        "probe": (str(record.get("app_id") or ""), effective_pem) if effective_pem else None,
+    }
+
+
+def update_app(
+    app_ref: str,
+    *,
+    name: str | None = None,
+    app_id: str | None = None,
+    pem: str | None = None,
+    client_id: str | None = None,
+    client_secret: str | None = None,
+    data_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    """Update a registered GitHub App's name, ID, OAuth credentials, or PEM key."""
+    saved = _update_app_record(
+        app_ref,
+        name=name,
+        app_id=app_id,
+        pem=pem,
+        client_id=client_id,
+        client_secret=client_secret,
+        data_dir=data_dir,
+    )
+    if saved is None:
+        return None
+    # New credentials: ask GitHub what the app is called now. Outside the lock.
+    meta = _probe_app_metadata(*saved["probe"]) if saved["probe"] else None
+    box = _secret_box()
+    with _STORE_LOCK:
+        data = _load_raw(data_dir)
+        record = next((a for a in data["apps"] if str(a.get("id") or "") == app_ref), None)
+        if record is None:
+            return None
+        if meta and any(meta[k] for k in ("slug", "html_url", "owner")):
+            for key in ("slug", "html_url", "owner"):
+                if meta[key]:
+                    record[key] = meta[key]
+            _save_raw(data, data_dir)
+        count = sum(1 for acc in data["accounts"] if str(acc.get("app_ref") or "") == app_ref)
+        return _app_public(record, box, account_count=count)
+
+
+@_store_change
+def _set_app_error(app_ref: str, msg: str, data_dir: Path | None = None) -> None:
+    data = _load_raw(data_dir)
+    for a in data["apps"]:
+        if str(a.get("id") or "") == app_ref:
+            a["last_error"] = msg
+    _save_raw(data, data_dir)
 
 
 def test_app(app_ref: str, *, data_dir: Path | None = None) -> dict[str, Any]:
@@ -899,11 +1046,7 @@ def test_app(app_ref: str, *, data_dir: Path | None = None) -> dict[str, Any]:
         meta = _app_jwt_request(app_secrets, f"{GITHUB_API_BASE}/app", method="GET")
     except Exception as err:
         msg = coerce_error(err, account_name=app_secrets["name"], endpoint="GET /app")
-        data = _load_raw(data_dir)
-        for a in data["apps"]:
-            if str(a.get("id") or "") == app_ref:
-                a["last_error"] = msg
-        _save_raw(data, data_dir)
+        _set_app_error(app_ref, msg, data_dir)
         return {"ok": False, "slug": None, "owner": None, "detail": None, "error": msg}
 
     slug = str((meta or {}).get("slug") or app_secrets["slug"])
@@ -912,19 +1055,20 @@ def test_app(app_ref: str, *, data_dir: Path | None = None) -> dict[str, Any]:
     owner = str(owner_obj.get("login") or app_secrets["owner"])
     installs = (meta or {}).get("installations_count")
 
-    data = _load_raw(data_dir)
-    now = _now_iso()
-    for a in data["apps"]:
-        if str(a.get("id") or "") == app_ref:
-            if slug:
-                a["slug"] = slug
-            if html_url:
-                a["html_url"] = html_url
-            if owner:
-                a["owner"] = owner
-            a["updated_at"] = now
-            a["last_error"] = None
-    _save_raw(data, data_dir)
+    with _STORE_LOCK:
+        data = _load_raw(data_dir)
+        now = _now_iso()
+        for a in data["apps"]:
+            if str(a.get("id") or "") == app_ref:
+                if slug:
+                    a["slug"] = slug
+                if html_url:
+                    a["html_url"] = html_url
+                if owner:
+                    a["owner"] = owner
+                a["updated_at"] = now
+                a["last_error"] = None
+        _save_raw(data, data_dir)
 
     parts: list[str] = []
     if slug:
@@ -942,6 +1086,7 @@ def test_app(app_ref: str, *, data_dir: Path | None = None) -> dict[str, Any]:
     }
 
 
+@_store_change
 def delete_app(app_ref: str, *, data_dir: Path | None = None) -> bool:
     """Delete a registered GitHub App and all accounts bound to it."""
     data = _load_raw(data_dir)
@@ -1004,11 +1149,7 @@ def sync_app_installations(app_ref: str, *, data_dir: Path | None = None) -> lis
             batch = _app_jwt_request(app_secrets, url, method="GET")
         except Exception as err:
             msg = coerce_error(err, account_name=app_secrets["name"], endpoint="GET /app/installations")
-            data = _load_raw(data_dir)
-            for a in data["apps"]:
-                if a.get("id") == app_ref:
-                    a["last_error"] = msg
-            _save_raw(data, data_dir)
+            _set_app_error(app_ref, msg, data_dir)
             raise GithubCoreError(msg, code="sync_failed", account_name=app_secrets["name"]) from err
         if not isinstance(batch, list) or not batch:
             break
@@ -1016,77 +1157,78 @@ def sync_app_installations(app_ref: str, *, data_dir: Path | None = None) -> lis
         if len(batch) < 100:
             break
 
-    data = _load_raw(data_dir)
-    now = _now_iso()
-    seen_inst_ids: set[int] = set()
-    synced: list[dict[str, Any]] = []
+    with _STORE_LOCK:
+        data = _load_raw(data_dir)
+        now = _now_iso()
+        seen_inst_ids: set[int] = set()
+        synced: list[dict[str, Any]] = []
 
-    for inst in installations:
-        inst_id = inst.get("id")
-        if not isinstance(inst_id, int):
-            continue
-        seen_inst_ids.add(inst_id)
-        acc_obj = inst.get("account") if isinstance(inst.get("account"), dict) else {}
-        login = str(acc_obj.get("login") or "").strip()
-        acc_type = str(acc_obj.get("type") or "User").strip()
-        repo_sel = str(inst.get("repository_selection") or "")
-        default_name = f"{login} (Org)" if acc_type.lower() == "organization" else f"{login} (App)"
-        taken_names = {str(a.get("name") or "").lower() for a in data["accounts"]}
-        if login and default_name.lower() in taken_names:
-            default_name = f"{login} ({app_secrets['name']})"
+        for inst in installations:
+            inst_id = inst.get("id")
+            if not isinstance(inst_id, int):
+                continue
+            seen_inst_ids.add(inst_id)
+            acc_obj = inst.get("account") if isinstance(inst.get("account"), dict) else {}
+            login = str(acc_obj.get("login") or "").strip()
+            acc_type = str(acc_obj.get("type") or "User").strip()
+            repo_sel = str(inst.get("repository_selection") or "")
+            default_name = f"{login} (Org)" if acc_type.lower() == "organization" else f"{login} (App)"
+            taken_names = {str(a.get("name") or "").lower() for a in data["accounts"]}
+            if login and default_name.lower() in taken_names:
+                default_name = f"{login} ({app_secrets['name']})"
 
-        existing = next(
-            (
-                a
-                for a in data["accounts"]
-                if a.get("auth_type") == "github_app_installation"
+            existing = next(
+                (
+                    a
+                    for a in data["accounts"]
+                    if a.get("auth_type") == "github_app_installation"
+                    and a.get("app_ref") == app_ref
+                    and a.get("installation_id") == inst_id
+                ),
+                None,
+            )
+            if existing is not None:
+                existing["username"] = login or existing.get("username") or ""
+                existing["account_type"] = acc_type
+                existing["repositories_selection"] = repo_sel
+                existing["updated_at"] = now
+                existing["last_error"] = None
+                synced.append(existing)
+            else:
+                base_slug = _slugify(f"{login or inst_id}-org" if acc_type.lower() == "organization" else f"{login or inst_id}-app")
+                rec = {
+                    "id": _unique_id(data["accounts"], base_slug),
+                    "name": default_name if login else f"{app_secrets['name']} #{inst_id}",
+                    "auth_type": "github_app_installation",
+                    "app_ref": app_ref,
+                    "username": login,
+                    "account_type": acc_type,
+                    "installation_id": inst_id,
+                    "repositories_selection": repo_sel,
+                    "created_at": now,
+                    "updated_at": now,
+                    "last_tested_at": now,
+                    "last_error": None,
+                }
+                data["accounts"].append(rec)
+                synced.append(rec)
+
+        # Prune uninstalled installations for this app.
+        data["accounts"] = [
+            a
+            for a in data["accounts"]
+            if not (
+                a.get("auth_type") == "github_app_installation"
                 and a.get("app_ref") == app_ref
-                and a.get("installation_id") == inst_id
-            ),
-            None,
-        )
-        if existing is not None:
-            existing["username"] = login or existing.get("username") or ""
-            existing["account_type"] = acc_type
-            existing["repositories_selection"] = repo_sel
-            existing["updated_at"] = now
-            existing["last_error"] = None
-            synced.append(existing)
-        else:
-            base_slug = _slugify(f"{login or inst_id}-org" if acc_type.lower() == "organization" else f"{login or inst_id}-app")
-            rec = {
-                "id": _unique_id(data["accounts"], base_slug),
-                "name": default_name if login else f"{app_secrets['name']} #{inst_id}",
-                "auth_type": "github_app_installation",
-                "app_ref": app_ref,
-                "username": login,
-                "account_type": acc_type,
-                "installation_id": inst_id,
-                "repositories_selection": repo_sel,
-                "created_at": now,
-                "updated_at": now,
-                "last_tested_at": now,
-                "last_error": None,
-            }
-            data["accounts"].append(rec)
-            synced.append(rec)
+                and a.get("installation_id") not in seen_inst_ids
+            )
+        ]
 
-    # Prune uninstalled installations for this app.
-    data["accounts"] = [
-        a
-        for a in data["accounts"]
-        if not (
-            a.get("auth_type") == "github_app_installation"
-            and a.get("app_ref") == app_ref
-            and a.get("installation_id") not in seen_inst_ids
-        )
-    ]
-
-    for a in data["apps"]:
-        if a.get("id") == app_ref:
-            a["last_synced_at"] = now
-            a["last_error"] = None
-    _save_raw(data, data_dir)
+        for a in data["apps"]:
+            if a.get("id") == app_ref:
+                a["last_synced_at"] = now
+                a["last_error"] = None
+        _save_raw(data, data_dir)
 
     apps_by_id = {str(a.get("id") or ""): a for a in data["apps"]}
     box = _secret_box()
@@ -1289,57 +1431,58 @@ def exchange_oauth_code(
         ) from err
 
     box = _secret_box()
-    data = _load_raw(data_dir)
-    now_iso = _now_iso()
+    with _STORE_LOCK:
+        data = _load_raw(data_dir)
+        now_iso = _now_iso()
 
-    existing = next(
-        (
-            a
-            for a in data["accounts"]
-            if a.get("auth_type") == "github_app_user"
-            and a.get("app_ref") == app_ref
-            and (username and str(a.get("username") or "").lower() == username.lower())
-        ),
-        None,
-    )
-    if existing is not None:
-        existing["username"] = username
-        existing["access_token_secret"] = _wrap_secret(access_token, box)
-        if refresh_token:
-            existing["refresh_token_secret"] = _wrap_secret(refresh_token, box)
-        existing["token_expires_at"] = token_expires_at
-        existing["refresh_token_expires_at"] = refresh_expires_at
-        if installation_id is not None:
-            existing["installation_id"] = installation_id
-        existing["updated_at"] = now_iso
-        existing["last_tested_at"] = now_iso
-        existing["last_error"] = None
-        record = existing
-    else:
-        default_name = f"@{username}" if username else f"{app_secrets['name']} user"
-        taken_names = {str(a.get("name") or "").lower() for a in data["accounts"]}
-        if username and default_name.lower() in taken_names:
-            default_name = f"@{username} ({app_secrets['name']})"
-        record = {
-            "id": _unique_id(data["accounts"], _slugify(username or app_secrets["name"])),
-            "name": default_name,
-            "auth_type": "github_app_user",
-            "app_ref": app_ref,
-            "username": username,
-            "account_type": "User",
-            "installation_id": installation_id,
-            "access_token_secret": _wrap_secret(access_token, box),
-            "refresh_token_secret": _wrap_secret(refresh_token, box) if refresh_token else "",
-            "token_expires_at": token_expires_at,
-            "refresh_token_expires_at": refresh_expires_at,
-            "created_at": now_iso,
-            "updated_at": now_iso,
-            "last_tested_at": now_iso,
-            "last_error": None,
-        }
-        data["accounts"].append(record)
+        existing = next(
+            (
+                a
+                for a in data["accounts"]
+                if a.get("auth_type") == "github_app_user"
+                and a.get("app_ref") == app_ref
+                and (username and str(a.get("username") or "").lower() == username.lower())
+            ),
+            None,
+        )
+        if existing is not None:
+            existing["username"] = username
+            existing["access_token_secret"] = _wrap_secret(access_token, box)
+            if refresh_token:
+                existing["refresh_token_secret"] = _wrap_secret(refresh_token, box)
+            existing["token_expires_at"] = token_expires_at
+            existing["refresh_token_expires_at"] = refresh_expires_at
+            if installation_id is not None:
+                existing["installation_id"] = installation_id
+            existing["updated_at"] = now_iso
+            existing["last_tested_at"] = now_iso
+            existing["last_error"] = None
+            record = existing
+        else:
+            default_name = f"@{username}" if username else f"{app_secrets['name']} user"
+            taken_names = {str(a.get("name") or "").lower() for a in data["accounts"]}
+            if username and default_name.lower() in taken_names:
+                default_name = f"@{username} ({app_secrets['name']})"
+            record = {
+                "id": _unique_id(data["accounts"], _slugify(username or app_secrets["name"])),
+                "name": default_name,
+                "auth_type": "github_app_user",
+                "app_ref": app_ref,
+                "username": username,
+                "account_type": "User",
+                "installation_id": installation_id,
+                "access_token_secret": _wrap_secret(access_token, box),
+                "refresh_token_secret": _wrap_secret(refresh_token, box) if refresh_token else "",
+                "token_expires_at": token_expires_at,
+                "refresh_token_expires_at": refresh_expires_at,
+                "created_at": now_iso,
+                "updated_at": now_iso,
+                "last_tested_at": now_iso,
+                "last_error": None,
+            }
+            data["accounts"].append(record)
 
-    _save_raw(data, data_dir)
+        _save_raw(data, data_dir)
     apps_by_id = {str(a.get("id") or ""): a for a in data["apps"]}
     return _account_public(record, apps_by_id, box)
 
@@ -1407,15 +1550,23 @@ def refresh_user_token(account_id: str, *, force: bool = False, data_dir: Path |
         expires_in = token_data.get("expires_in")
         refresh_expires_in = token_data.get("refresh_token_expires_in")
 
-        record["access_token_secret"] = _wrap_secret(new_access, box)
-        record["refresh_token_secret"] = _wrap_secret(new_refresh, box)
-        if isinstance(expires_in, (int, float)):
-            record["token_expires_at"] = int(now_ts + int(expires_in))
-        if isinstance(refresh_expires_in, (int, float)):
-            record["refresh_token_expires_at"] = int(now_ts + int(refresh_expires_in))
-        record["updated_at"] = _now_iso()
-        record["last_error"] = None
-        _save_raw(data, data_dir)
+        # The file may have changed while GitHub answered: write the new tokens onto
+        # a fresh copy, so nothing saved meanwhile is dropped and nothing here is.
+        with _STORE_LOCK:
+            data = _load_raw(data_dir)
+            record = next(
+                (a for a in data["accounts"] if str(a.get("id") or "") == account_id), None
+            )
+            if record is not None:
+                record["access_token_secret"] = _wrap_secret(new_access, box)
+                record["refresh_token_secret"] = _wrap_secret(new_refresh, box)
+                if isinstance(expires_in, (int, float)):
+                    record["token_expires_at"] = int(now_ts + int(expires_in))
+                if isinstance(refresh_expires_in, (int, float)):
+                    record["refresh_token_expires_at"] = int(now_ts + int(refresh_expires_in))
+                record["updated_at"] = _now_iso()
+                record["last_error"] = None
+                _save_raw(data, data_dir)
         return new_access
 
 
@@ -1444,12 +1595,14 @@ def _find_app_for_installation(installation_id: int, *, data_dir: Path | None = 
 
 def list_accounts(*, data_dir: Path | None = None) -> list[dict[str, Any]]:
     """Return safe metadata for all saved GitHub Accounts (never raw secrets)."""
+    _import_legacy_token(data_dir)
     box = _secret_box()
     data = _load_raw(data_dir)
     apps_by_id = {str(a.get("id") or ""): a for a in data["apps"]}
     return [_account_public(acc, apps_by_id, box) for acc in data["accounts"]]
 
 
+@_store_change
 def create_account(
     name: str,
     pat: str,
@@ -1531,6 +1684,7 @@ def create_accounts_batch(
     return {"created": created, "verified": verified, "errors": errors}
 
 
+@_store_change
 def update_account(
     account_id: str,
     *,
@@ -1565,6 +1719,7 @@ def update_account(
     return _account_public(record, apps_by_id, box)
 
 
+@_store_change
 def set_default_account(account_id: str, *, data_dir: Path | None = None) -> dict[str, Any] | None:
     """Move ``account_id`` to the top of the list so widgets use it as Default."""
     box = _secret_box()
@@ -1579,6 +1734,7 @@ def set_default_account(account_id: str, *, data_dir: Path | None = None) -> dic
     return _account_public(record, apps_by_id, box)
 
 
+@_store_change
 def delete_account(account_id: str, *, data_dir: Path | None = None) -> bool:
     data = _load_raw(data_dir)
     before = len(data["accounts"])
@@ -1646,23 +1802,25 @@ def get_account(
     When ``account_id`` is blank or ``None``, defaults to the first saved
     account (preferring a user-authorized account if one exists? No: first
     saved account in list order, predictable and matches the UI). Falls back
-    to legacy ``SETTINGS_STORE`` credentials if no accounts exist yet.
+    to the username GitHub Core used to keep in Settings if no accounts exist
+    (its token is imported as an account, see ``_import_legacy_token``).
     """
+    _import_legacy_token(data_dir)
     data = _load_raw(data_dir)
     accounts = data["accounts"]
     wanted = (account_id or "").strip()
 
     if not accounts:
         legacy = _legacy_settings()
-        if not wanted and legacy:
+        if not wanted and legacy.get("username"):
             return {
                 "id": _LEGACY_ACCOUNT_ID,
                 "name": "Legacy GitHub Core settings",
                 "auth_type": "pat",
                 "account_type": "User",
                 "username": legacy["username"],
-                "token": legacy["token"],
-                "pat": legacy["token"],
+                "token": "",
+                "pat": "",
                 "installation_id": None,
                 "app_ref": "",
             }
@@ -1749,14 +1907,6 @@ def account_choices(
     """Dropdown choices for ``choices_from: "account"`` in all ``github_*`` widgets."""
     accounts = list_accounts(data_dir=data_dir)
     if not accounts:
-        legacy = _legacy_settings()
-        if legacy.get("token"):
-            label = (
-                f"Default (@{legacy['username']}, legacy settings)"
-                if legacy.get("username")
-                else "Default (legacy settings)"
-            )
-            return [{"value": "", "label": label}]
         if require_auth:
             return [
                 {
@@ -1805,6 +1955,7 @@ def get_token(account_id: str | None = None, *, data_dir: Path | None = None) ->
 
 def get_username(account_id: str | None = None, *, data_dir: Path | None = None) -> str:
     """Return the configured username/org login for ``account_id`` (or default)."""
+    _import_legacy_token(data_dir)
     data = _load_raw(data_dir)
     accounts = data["accounts"]
     wanted = (account_id or "").strip()
@@ -2212,17 +2363,18 @@ def test_connection(account_id: str, *, data_dir: Path | None = None) -> dict[st
     except Exception as err:
         error_msg = coerce_error(err, account_name=account["name"])
 
-    data = _load_raw(data_dir)
-    record = next((a for a in data["accounts"] if str(a.get("id") or "") == account_id), None)
-    if record is not None:
-        if error_msg is None:
-            if username:
-                record["username"] = username
-            record["last_tested_at"] = _now_iso()
-            record["last_error"] = None
-        else:
-            record["last_error"] = error_msg
-        _save_raw(data, data_dir)
+    with _STORE_LOCK:
+        data = _load_raw(data_dir)
+        record = next((a for a in data["accounts"] if str(a.get("id") or "") == account_id), None)
+        if record is not None:
+            if error_msg is None:
+                if username:
+                    record["username"] = username
+                record["last_tested_at"] = _now_iso()
+                record["last_error"] = None
+            else:
+                record["last_error"] = error_msg
+            _save_raw(data, data_dir)
 
     if error_msg is None:
         return {"ok": True, "username": username, "detail": detail, "error": None}
@@ -2267,8 +2419,7 @@ def blueprint() -> Blueprint:
         created_names: list[str],
         prev_created: str = "",
     ) -> str:
-        base_url = _public_base_url()
-        manifest = build_app_manifest(spec["name"], base_url)
+        manifest = build_app_manifest(spec["name"], github_return_urls())
         state = _create_state(
             "manifest",
             {
@@ -2302,8 +2453,8 @@ def blueprint() -> Blueprint:
             apps=apps,
             accounts=accounts,
             pat_accounts=pat_accounts,
-            legacy=_legacy_settings(),
-            base_url=_public_base_url(),
+            return_urls=github_return_urls(),
+            public_url_set=bool(_configured_public_url()),
             suggested_app_name="" if apps else "Tesserae GitHub",
         )
 
@@ -2516,9 +2667,26 @@ def blueprint() -> Blueprint:
             flash("GitHub App installation updated. Click 'Sync installations' on your app below.", "ok")
         return redirect(url_for("github_core_admin.index"))
 
+    @bp.get("/apps/<app_ref>/install")
+    def install_app_route(app_ref: str) -> Response:
+        """Send the browser to GitHub's install page with a state, so the sign-in
+        GitHub sends back after the install can be tied to this request."""
+        match = next((a for a in list_apps() if a["id"] == app_ref), None)
+        if match is None:
+            abort(404)
+        if not match["slug"]:
+            flash(f"GitHub App '{match['name']}' has no install page yet. Test the app first.", "warn")
+            return redirect(url_for("github_core_admin.index"))
+        redirect_uri = _external_url("github_core_admin.oauth_callback_route")
+        state = _create_state("oauth", {"app_ref": app_ref, "redirect_uri": redirect_uri})
+        return redirect(
+            f"{GITHUB_WEB_BASE}/apps/{urllib.parse.quote(match['slug'], safe='')}"
+            f"/installations/new?state={urllib.parse.quote(state, safe='')}"
+        )
+
     @bp.get("/apps/<app_ref>/oauth/start")
     def oauth_start_route(app_ref: str) -> Response:
-        redirect_uri = f"{_public_base_url()}/plugins/github_core/oauth/callback"
+        redirect_uri = _external_url("github_core_admin.oauth_callback_route")
         state = _create_state("oauth", {"app_ref": app_ref, "redirect_uri": redirect_uri})
         try:
             url = build_oauth_authorize_url(app_ref, redirect_uri, state)
@@ -2539,19 +2707,22 @@ def blueprint() -> Blueprint:
         raw_inst = (request.args.get("installation_id") or "").strip()
         inst_id = int(raw_inst) if raw_inst.isdigit() else None
 
-        app_ref: str | None = None
-        redirect_uri = f"{_public_base_url()}/plugins/github_core/oauth/callback"
-
-        if state:
-            pending = _consume_state(state, expected_kind="oauth")
-            if pending is None:
-                flash("GitHub OAuth state expired or invalid. Try authorizing again.", "warn")
-                return redirect(url_for("github_core_admin.index"))
-            app_ref = str(pending.get("app_ref") or "")
-            redirect_uri = str(pending.get("redirect_uri") or redirect_uri)
-        elif inst_id is not None:
-            # request_oauth_on_install sends code + installation_id without a state param.
-            app_ref = _find_app_for_installation(inst_id)
+        # A code is exchanged only with the state this page handed out, used once.
+        # An install started on GitHub itself comes back without one: the install
+        # stands, and the user finishes here with Sync installations and Authorize user.
+        if not state:
+            flash(
+                "GitHub sent a sign-in that did not start from this page, so it was not used. "
+                "If you just installed the app, click 'Sync installations', then 'Authorize user'.",
+                "warn",
+            )
+            return redirect(url_for("github_core_admin.index"))
+        pending = _consume_state(state, expected_kind="oauth")
+        if pending is None:
+            flash("GitHub OAuth state expired or invalid. Try authorizing again.", "warn")
+            return redirect(url_for("github_core_admin.index"))
+        app_ref = str(pending.get("app_ref") or "")
+        redirect_uri = str(pending.get("redirect_uri") or "")
 
         if not code or not app_ref:
             flash("Could not match the GitHub OAuth callback to a registered GitHub App.", "warn")

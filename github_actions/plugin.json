@@ -1,5 +1,6 @@
 {
   "tesserae_compat": "1.x",
+  "tesserae_min": "0.463.0",
   "name": "GitHub, Actions",
   "version": "0.3.0",
   "kind": "widget",

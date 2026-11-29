@@ -6,7 +6,6 @@ Bundle of 16 widgets:
 
 - **GitHub Core** (`github_core`), shared multi-account GitHub App & account manager (`/plugins/github_core/`). Supports 1-click GitHub App setup (Manifest flow), personal and multi-organization installations with automatic short-lived token minting, GitHub App User OAuth with automatic token refresh, and optional Personal Access Token fallback. No cell of its own; every other widget lets you pick which account to use.
 - **GitHub Inbox** (`github_inbox`), every open issue, pull request and discussion across the repos you own, grouped by repo or by kind, with repos to leave out picked from a list or excluded by pattern.
-- **GitHub Issue Queue** (`github_issue_queue`), open issues assigned to you and issues you opened (or unassigned vs assigned issues across an organization).
 - **GitHub Actions** (`github_actions`), CI run status for a repo's recent workflows. Leave Repos blank to scan the account's most recently pushed repos (capped by "Max repos to scan", default 10).
 - **GitHub Activity** (`github_activity`), commit / PR / issue activity feed.
 - **GitHub Activity Heatmap** (`github_activity_heatmap`), a year of contribution squares.
@@ -28,7 +27,7 @@ Open **Admin pages → GitHub Core** (`/plugins/github_core/`) after installing:
 1. **GitHub Apps (1-click or manual)**: Create one or multiple private GitHub Apps (use **Add another GitHub App** to create several in sequence for personal accounts and/or organizations, or register multiple existing apps manually). All credentials (PEM private keys, client secrets, OAuth tokens) are encrypted at rest with Tesserae's `SecretBox`.
 2. **Install & authorize**: Click **Install on GitHub** on each app to attach your personal account and/or organizations. GitHub redirects back to Tesserae, syncing installations and authorizing your user OAuth account. Use **Sync all apps** to refresh installations across every registered GitHub App, or **Edit** / **Test** any app directly.
 3. **Personal Access Tokens (PATs)**: Add one or multiple classic (`ghp_...`) or fine-grained (`github_pat_...`) PATs as named accounts (use **Add another PAT** to add several at once, with automatic live verification and `@username` detection on save).
-4. **Pick per widget or set Default**: Use **Set default** on any account in **Connected GitHub Accounts**, or pick a specific **Account** in any widget's options (blank uses the default account, or public access on widgets that don't require auth). Existing legacy single-token settings continue working automatically.
+4. **Pick per widget or set Default**: Use **Set default** on any account in **Connected GitHub Accounts**, or pick a specific **Account** in any widget's options (blank uses the default account, or public access on widgets that don't require auth). A token saved in the old GitHub Core settings is imported once as a PAT account named **Token from Settings**, which you can rename, replace or delete like any other.
 
 ### GitHub Inbox
 

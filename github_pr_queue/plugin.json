@@ -1,5 +1,6 @@
 {
   "tesserae_compat": "1.x",
+  "tesserae_min": "0.463.0",
   "name": "GitHub, PR Queue",
   "version": "0.2.3",
   "kind": "widget",

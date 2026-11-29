@@ -148,7 +148,17 @@ def test_build_app_jwt_produces_valid_rs256_structure(core_env, test_rsa_pem):
 
 def test_build_app_manifest_includes_all_readonly_permissions(core_env):
     core, _, _ = core_env
-    manifest = core.build_app_manifest("My Tesserae", "http://tesserae.local:5000/")
+    base = "http://tesserae.local:5000"
+    manifest = core.build_app_manifest(
+        "My Tesserae",
+        {
+            "home_url": base,
+            "callback_url": f"{base}/plugins/github_core/oauth/callback",
+            "setup_url": f"{base}/plugins/github_core/apps/installed",
+            "redirect_url": f"{base}/plugins/github_core/apps/manifest/callback",
+        },
+    )
+    assert manifest["url"] == base
     assert manifest["name"] == "My Tesserae"
     assert manifest["redirect_url"] == "http://tesserae.local:5000/plugins/github_core/apps/manifest/callback"
     assert manifest["callback_urls"] == ["http://tesserae.local:5000/plugins/github_core/oauth/callback"]
@@ -309,8 +319,8 @@ def test_user_oauth_exchange_and_automatic_refresh(core_env, monkeypatch, test_r
 # ----- Legacy fallback & choices -------------------------------------
 
 
-def test_legacy_settings_fallback_and_account_choices(core_env):
-    core, app, _ = core_env
+def test_the_token_from_settings_becomes_an_account_once(core_env):
+    core, app, data_dir = core_env
     assert core.account_choices(require_auth=False) == [
         {"value": "", "label": "Public (no account connected)"}
     ]
@@ -319,16 +329,44 @@ def test_legacy_settings_fallback_and_account_choices(core_env):
     app.config["SETTINGS_STORE"] = _FakeSettingsStore(
         {"plugins": {"github_core": {"username": "legacyuser", "token_secret": "ghp_legacy_123456"}}}
     )
+    # The first read imports it as an ordinary PAT account, encrypted like any other.
     assert core.get_token() == "ghp_legacy_123456"
     assert core.get_username() == "legacyuser"
-    choices = core.account_choices(require_auth=True)
-    assert choices == [{"value": "", "label": "Default (@legacyuser, legacy settings)"}]
+    accounts = core.list_accounts()
+    assert [(a["name"], a["auth_type"], a["username"]) for a in accounts] == [
+        ("Token from Settings", "pat", "legacyuser")
+    ]
+    raw = (data_dir / "accounts.json").read_text(encoding="utf-8")
+    assert "ghp_legacy_123456" not in raw and '"legacy_imported": true' in raw
 
-    # Adding a real account supersedes legacy fallback cleanly.
+    # It can be edited now, which the old Settings fields no longer allow.
+    core.update_account(accounts[0]["id"], pat="ghp_replaced_654321")
+    assert core.get_token() == "ghp_replaced_654321"
+    assert len(core.list_accounts()) == 1
+
+    # Another account sits beside it; the imported one stays the default.
     acc = core.create_account("Work PAT", "ghp_work_987654321")
-    choices2 = core.account_choices(require_auth=True)
-    assert choices2[0]["value"] == ""
-    assert choices2[1]["value"] == acc["id"]
+    choices = core.account_choices(require_auth=True)
+    assert [c["value"] for c in choices] == ["", accounts[0]["id"], acc["id"]]
+
+    # Deleting it does not bring the token back from Settings.
+    assert core.delete_account(accounts[0]["id"])
+    assert core.delete_account(acc["id"])
+    assert core.list_accounts() == []
+    assert core.get_token() == ""
+    # The username alone is still the default for widgets that only need one.
+    assert core.get_username() == "legacyuser"
+
+
+def test_a_username_alone_in_settings_is_not_imported(core_env):
+    core, app, data_dir = core_env
+    app.config["SETTINGS_STORE"] = _FakeSettingsStore(
+        {"plugins": {"github_core": {"username": "legacyuser"}}}
+    )
+    assert core.list_accounts() == []
+    assert core.get_username() == "legacyuser"
+    assert core.get_token() == ""
+    assert not (data_dir / "accounts.json").exists()
 
 
 # ----- Error diagnostics ---------------------------------------------
@@ -374,7 +412,6 @@ ALL_WIDGETS = [
     "github_commit_cadence",
     "github_contributions",
     "github_inbox",
-    "github_issue_queue",
     "github_pr_count",
     "github_pr_queue",
     "github_releases",
@@ -419,7 +456,6 @@ def test_pr_queue_actions_releases_surface_api_errors_instead_of_swallowing(core
         ("github_actions", {"account": acc["id"], "repos": "acme/api"}),
         ("github_releases", {"account": acc["id"], "repos": "acme/api"}),
         ("github_pr_queue", {"account": acc["id"]}),
-        ("github_issue_queue", {"account": acc["id"]}),
     ]:
         mod = _load_module(wid)
         out = mod.fetch(opts, {}, ctx={"data_dir": str(tmp_path / wid), "fresh": True})
@@ -551,6 +587,222 @@ def test_admin_blueprint_manifest_and_oauth_routes(core_env, monkeypatch, test_r
     accounts = core.list_accounts()
     assert any(a["auth_type"] == "github_app_user" and a["username"] == "octocat" for a in accounts)
     assert any(a["auth_type"] == "github_app_installation" and a["username"] == "demo-org" for a in accounts)
+
+
+# ----- Review fixes: store lock, state, encryption, URLs -------------
+
+
+def test_changes_from_many_threads_are_all_kept(core_env):
+    """Every change reads the file and writes it back whole; without one lock
+    around both, two changes that start together drop one of them."""
+    import threading
+
+    core, app, data_dir = core_env
+    real_load = core._load_raw
+
+    def slow_load(dd=None):
+        data = real_load(dd)
+        time.sleep(0.002)
+        return data
+
+    core._load_raw = slow_load
+    errors: list[BaseException] = []
+
+    def add(i: int) -> None:
+        try:
+            with app.app_context():
+                core.create_account(f"PAT {i}", f"ghp_thread_{i:06d}", data_dir=data_dir)
+        except BaseException as err:  # noqa: BLE001
+            errors.append(err)
+
+    threads = [threading.Thread(target=add, args=(i,)) for i in range(24)]
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    finally:
+        core._load_raw = real_load
+    assert not errors
+    assert len(core.list_accounts()) == 24
+
+
+def test_a_refresh_keeps_what_was_saved_while_github_answered(core_env, monkeypatch, test_rsa_pem):
+    """The refresh token is single-use. The new one is written onto a fresh copy of
+    the file, so an account added during the request survives and so does the token."""
+    core, _, data_dir = core_env
+    app_rec = core._upsert_app(
+        name="App", app_id="1", pem=test_rsa_pem, client_id="Iv1.x", client_secret="s"
+    )
+
+    def fake_urlopen(req, timeout=15):
+        if "login/oauth/access_token" in req.full_url:
+            body = req.data.decode("utf-8")
+            if "refresh_token" in body:
+                # Someone saves a PAT on the admin page while GitHub is answering.
+                core.create_account("Added meanwhile", "ghp_meanwhile_123456")
+                return _FakeHTTPResp(
+                    {"access_token": "ghu_new", "refresh_token": "ghr_new", "expires_in": 28800}
+                )
+            return _FakeHTTPResp(
+                {"access_token": "ghu_old", "refresh_token": "ghr_old", "expires_in": 1}
+            )
+        if req.full_url == "https://api.github.com/user":
+            return _FakeHTTPResp({"login": "octocat"})
+        raise AssertionError(req.full_url)
+
+    monkeypatch.setattr(core.urllib.request, "urlopen", fake_urlopen)
+    acc = core.exchange_oauth_code(app_rec["id"], "code", "http://x/cb")
+    assert core.refresh_user_token(acc["id"]) == "ghu_new"
+
+    names = {a["name"] for a in core.list_accounts()}
+    assert "Added meanwhile" in names
+    stored = json.loads((data_dir / "accounts.json").read_text(encoding="utf-8"))
+    user = next(a for a in stored["accounts"] if a["id"] == acc["id"])
+    assert core._unwrap_secret(user["refresh_token_secret"]) == "ghr_new"
+    assert core._unwrap_secret(user["access_token_secret"]) == "ghu_new"
+
+
+def test_the_accounts_file_is_owner_only(core_env):
+    core, _, data_dir = core_env
+    core.create_account("PAT", "ghp_mode_123456")
+    path = data_dir / "accounts.json"
+    if sys.platform != "win32":
+        assert path.stat().st_mode & 0o777 == 0o600
+        # Still owner-only after a file left open by an older version is rewritten.
+        path.chmod(0o644)
+        core.create_account("PAT 2", "ghp_mode_654321")
+        assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_no_secret_is_stored_or_read_without_a_secret_box(core_env, tmp_path):
+    core, app, _ = core_env
+    app.config["SECRET_BOX"] = None
+    with pytest.raises(RuntimeError, match="SecretBox"):
+        core._wrap_secret("ghp_plain_123456")
+    with pytest.raises(RuntimeError, match="SecretBox"):
+        core._unwrap_secret("enc:test:abcd")
+    with pytest.raises(RuntimeError, match="SecretBox"):
+        core.create_account("PAT", "ghp_plain_123456")
+    assert not (tmp_path / "github_core_data" / "accounts.json").exists()
+    # A box handed in is used as it is.
+    box = _FakeSecretBox()
+    assert core._unwrap_secret(core._wrap_secret("ghp_plain_123456", box), box) == "ghp_plain_123456"
+
+
+def _one_app(core, test_rsa_pem):
+    return core._upsert_app(
+        name="Demo",
+        app_id="7777",
+        pem=test_rsa_pem,
+        slug="tesserae-demo",
+        client_id="Iv1.demo",
+        client_secret="demo-secret",
+    )
+
+
+def test_a_sign_in_without_this_pages_state_is_never_exchanged(core_env, monkeypatch, test_rsa_pem):
+    core, app, _ = core_env
+    app.register_blueprint(core.blueprint(), url_prefix="/plugins/github_core")
+    _one_app(core, test_rsa_pem)
+    asked: list[str] = []
+
+    def fake_urlopen(req, timeout=15):
+        asked.append(req.full_url)
+        raise AssertionError(req.full_url)
+
+    monkeypatch.setattr(core.urllib.request, "urlopen", fake_urlopen)
+    client = app.test_client()
+    # What GitHub sends after an install that did not start here: a code, no state.
+    for query in (
+        "code=attacker&installation_id=3003&setup_action=install",
+        "code=attacker",
+        "code=attacker&installation_id=3003&state=made-up",
+    ):
+        r = client.get(f"/plugins/github_core/oauth/callback?{query}")
+        assert r.status_code == 302
+    assert asked == []
+    assert core.list_accounts() == []
+
+
+def test_install_goes_to_github_with_a_state_that_works_once(core_env, monkeypatch, test_rsa_pem):
+    core, app, _ = core_env
+    app.register_blueprint(core.blueprint(), url_prefix="/plugins/github_core")
+    rec = _one_app(core, test_rsa_pem)
+
+    def fake_urlopen(req, timeout=15):
+        if "login/oauth/access_token" in req.full_url:
+            return _FakeHTTPResp({"access_token": "ghu_tok", "refresh_token": "ghr_tok"})
+        if req.full_url == "https://api.github.com/user":
+            return _FakeHTTPResp({"login": "octocat"})
+        if "/app/installations?" in req.full_url:
+            return _FakeHTTPResp(
+                [{"id": 3003, "account": {"login": "octocat", "type": "User"}}]
+            )
+        raise AssertionError(req.full_url)
+
+    monkeypatch.setattr(core.urllib.request, "urlopen", fake_urlopen)
+    client = app.test_client()
+    r = client.get(f"/plugins/github_core/apps/{rec['id']}/install")
+    assert r.status_code == 302
+    loc = r.headers["Location"]
+    assert loc.startswith("https://github.com/apps/tesserae-demo/installations/new?state=")
+    state = loc.split("state=", 1)[1]
+
+    cb = f"/plugins/github_core/oauth/callback?code=ok&installation_id=3003&state={state}"
+    assert client.get(cb).status_code == 302
+    users = [a for a in core.list_accounts() if a["auth_type"] == "github_app_user"]
+    assert [a["username"] for a in users] == ["octocat"]
+    # The same state a second time is refused.
+    assert client.get(cb).status_code == 302
+    assert len([a for a in core.list_accounts() if a["auth_type"] == "github_app_user"]) == 1
+
+    assert client.get("/plugins/github_core/apps/nope/install").status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("public_url", "script_root", "expected"),
+    [
+        # No Public URL: the address in use, prefix included.
+        ("", "", "http://localhost/plugins/github_core/oauth/callback"),
+        (
+            "",
+            "/api/hassio_ingress/tok",
+            "http://localhost/api/hassio_ingress/tok/plugins/github_core/oauth/callback",
+        ),
+        # A Public URL: under it, without the prefix of the request that asked.
+        (
+            "https://frames.example.com",
+            "/api/hassio_ingress/tok",
+            "https://frames.example.com/plugins/github_core/oauth/callback",
+        ),
+        (
+            "https://example.com/tesserae/",
+            "",
+            "https://example.com/tesserae/plugins/github_core/oauth/callback",
+        ),
+    ],
+)
+def test_return_addresses_follow_the_routes_and_the_public_url(
+    core_env, public_url, script_root, expected
+):
+    core, app, _ = core_env
+    app.register_blueprint(core.blueprint(), url_prefix="/plugins/github_core")
+    app.config["SETTINGS_STORE"] = _FakeSettingsStore({"app": {"public_url": public_url}})
+    with app.test_request_context("/plugins/github_core/", environ_overrides={"SCRIPT_NAME": script_root}):
+        urls = core.github_return_urls()
+        manifest = core.build_app_manifest("Demo", urls)
+    assert urls["callback_url"] == expected
+    assert manifest["callback_urls"] == [expected]
+    stem = expected.removesuffix("/oauth/callback")
+    assert manifest["setup_url"] == f"{stem}/apps/installed"
+    assert manifest["redirect_url"] == f"{stem}/apps/manifest/callback"
+
+
+def test_every_manifest_names_the_first_server_that_can_run_it():
+    for manifest in sorted(REPO_ROOT.glob("github_*/plugin.json")):
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        assert data.get("tesserae_min") == "0.463.0", manifest.parent.name
 
 
 # ----- Multiple GitHub Apps & Multiple PATs --------------------------
@@ -814,6 +1066,16 @@ def test_admin_index_template_renders_with_multiple_apps_and_pats(core_env, tmp_
     assert "Sync all apps" in body
     assert "Set default" in body
     assert "Test all" in body
+    # Install goes through this page's own route, which adds the state.
+    assert "/plugins/github_core/apps/app-one/install" in body
+    assert "installations/new" not in body
+    # The address GitHub will keep is shown, with a warning while no Public URL is set.
+    assert "http://localhost/plugins/github_core/oauth/callback" in body
+    assert "No Public URL is set" in body
+    app.config["SETTINGS_STORE"] = _FakeSettingsStore({"app": {"public_url": "https://frames.example.com"}})
+    body = client.get("/plugins/github_core/").get_data(as_text=True)
+    assert "https://frames.example.com/plugins/github_core/oauth/callback" in body
+    assert "No Public URL is set" not in body
 
 
 def test_org_github_app_installation_works_across_org_and_user_widgets(
@@ -981,114 +1243,6 @@ def test_org_github_app_installation_works_across_org_and_user_widgets(
         ctx={"data_dir": str(tmp_path / "s2"), "fresh": True},
     )
     assert not streak_user.get("error") and streak_user["current_streak"] == 1
-
-
-def test_github_issue_queue_personal_org_and_org_user_modes(
-    core_env, monkeypatch, tmp_path, test_rsa_pem
-):
-    core, _, _ = core_env
-    pat_acc = core.create_account("Personal PAT", "ghp_issue_test_123456", username="alice")
-    org_app = core._upsert_app(name="Acme App", app_id="6100", pem=test_rsa_pem, slug="acme-app")
-
-    queries: list[str] = []
-
-    def fake_urlopen(req, timeout=15):
-        if "/app/installations?" in req.full_url:
-            return _FakeHTTPResp(
-                [
-                    {
-                        "id": 4100,
-                        "account": {"login": "acme-org", "type": "Organization"},
-                        "repository_selection": "all",
-                    }
-                ]
-            )
-        if "/app/installations/4100/access_tokens" in req.full_url:
-            return _FakeHTTPResp({"token": "ghs_issue_org_tok", "expires_at": "2099-01-01T00:00:00Z"})
-        if "/search/issues?" in req.full_url:
-            import urllib.parse
-
-            q = urllib.parse.parse_qs(urllib.parse.urlparse(req.full_url).query)["q"][0]
-            queries.append(q)
-            if "no:assignee" in q and "-no:assignee" not in q:
-                return _FakeHTTPResp(
-                    {
-                        "total_count": 1,
-                        "items": [
-                            {
-                                "title": "Fix login timeout",
-                                "number": 42,
-                                "repository_url": "https://api.github.com/repos/acme-org/web",
-                                "created_at": "2026-11-10T00:00:00Z",
-                                "updated_at": "2026-11-21T00:00:00Z",
-                                "user": {"login": "bob"},
-                                "comments": 3,
-                                "labels": [{"name": "bug"}, {"name": "p1"}],
-                            }
-                        ],
-                    }
-                )
-            if "assignee:alice" in q and "-assignee:alice" not in q:
-                return _FakeHTTPResp(
-                    {
-                        "total_count": 1,
-                        "items": [
-                            {
-                                "title": "Add dark mode",
-                                "number": 7,
-                                "repository_url": "https://api.github.com/repos/alice/app",
-                                "created_at": "2026-11-18T00:00:00Z",
-                                "updated_at": "2026-11-20T00:00:00Z",
-                                "user": {"login": "alice"},
-                                "comments": 0,
-                                "labels": [{"name": "enhancement"}],
-                            }
-                        ],
-                    }
-                )
-            return _FakeHTTPResp({"total_count": 0, "items": []})
-        raise AssertionError(req.full_url)
-
-    monkeypatch.setattr(core.urllib.request, "urlopen", fake_urlopen)
-    org_acc = core.sync_app_installations(org_app["id"])[0]
-    mod = _load_module("github_issue_queue")
-
-    # 1) Personal account -> Assigned + Opened (excluding duplicates already assigned).
-    out_personal = mod.fetch(
-        {"account": pat_acc["id"]}, {}, ctx={"data_dir": str(tmp_path / "iq_p"), "fresh": True}
-    )
-    assert not out_personal.get("error")
-    assert len(out_personal["assigned"]) == 1
-    assert out_personal["assigned"][0]["labels"] == ["enhancement"]
-    assert "is:issue is:open assignee:alice" in queries
-    assert "is:issue is:open author:alice -assignee:alice" in queries
-
-    # 2) Organization App account (blank user) -> Unassigned vs Assigned across org.
-    out_org = mod.fetch(
-        {"account": org_acc["id"]}, {}, ctx={"data_dir": str(tmp_path / "iq_o"), "fresh": True}
-    )
-    assert not out_org.get("error")
-    assert out_org["assigned_label"] == "Unassigned"
-    assert out_org["opened_label"] == "Assigned"
-    assert out_org["assigned"][0]["number"] == 42
-    assert out_org["assigned"][0]["labels"] == ["bug", "p1"]
-    assert "is:issue is:open no:assignee org:acme-org" in queries
-    assert "is:issue is:open -no:assignee org:acme-org" in queries
-
-    # 3) Organization App account + explicit Username -> scoped to user inside that org.
-    out_org_user = mod.fetch(
-        {"account": org_acc["id"], "user": "alice"},
-        {},
-        ctx={"data_dir": str(tmp_path / "iq_ou"), "fresh": True},
-    )
-    assert not out_org_user.get("error")
-    assert "assigned_label" not in out_org_user
-    assert "is:issue is:open org:acme-org assignee:alice" in queries
-    assert "is:issue is:open org:acme-org author:alice -assignee:alice" in queries
-
-
-
-
 
 
 def test_github_actions_blank_repos_scans_most_recently_pushed_repos(core_env, monkeypatch, tmp_path):

@@ -8,14 +8,6 @@
   <p class="page-blurb">Create and manage multiple GitHub Apps, organization installations, user accounts, and Personal Access Tokens (PATs) shared by all <code>github_*</code> widgets. All credentials are encrypted at rest with Tesserae's <code>SecretBox</code>. Every widget lets you pick which account to use, or leave it on Default.</p>
 </div>
 
-{% if legacy and legacy.token and not accounts %}
-<section class="card gh-legacy-banner">
-  <p style="margin:0">
-    <strong>Legacy GitHub Core token active</strong>{% if legacy.username %} (<code>@{{ legacy.username }}</code>){% endif %}: your existing widgets keep working automatically. Connect one or more GitHub Apps or PATs below to unlock multi-account support.
-  </p>
-</section>
-{% endif %}
-
 <section id="gh-accounts" data-collapsible class="card">
   {{ card_head('Connected GitHub Accounts', icon_name='users-three', level=2, collapse='gh-accounts') }}
   <div id="gh-accounts-body" data-collapsible-body>
@@ -170,8 +162,8 @@
           {% endif %}
         </span>
         <div class="gh-actions">
-          {% if app.install_url %}
-          <a class="button" href="{{ app.install_url }}" target="_blank" rel="noopener" title="Install this app on your personal account or an organization">
+          {% if app.slug %}
+          <a class="button" href="{{ url_for('github_core_admin.install_app_route', app_ref=app.id) }}" target="_blank" rel="noopener" title="Install this app on your personal account or an organization">
             <i class="ph ph-download-simple" aria-hidden="true"></i>
             <span>Install on GitHub</span>
           </a>
@@ -263,8 +255,16 @@
         </div>
       </div>
       <p class="field-help">
-        Add multiple rows to create several GitHub Apps in sequence (e.g. one personal app plus one per organization). Callback URL sent to GitHub: <code>{{ base_url }}/plugins/github_core/oauth/callback</code>
+        Add multiple rows to create several GitHub Apps in sequence (e.g. one personal app plus one per organization).       </p>
+      <p class="field-help">
+        GitHub keeps this address with each app it creates and sends you back to it: <code>{{ return_urls.callback_url }}</code>
       </p>
+      {% if not public_url_set %}
+      <p class="field-help gh-url-warn" role="note">
+        <i class="ph ph-warning" aria-hidden="true"></i>
+        No Public URL is set, so this is the address you are using right now. If you reach Tesserae another way later (a different host name, or through Home Assistant), sign-in from GitHub will not find its way back. Set a Public URL in Settings before you create the app.
+      </p>
+      {% endif %}
       <div class="actions gh-form-actions">
         <button type="submit" class="primary" data-submit-btn>
           <i class="ph ph-rocket-launch" aria-hidden="true"></i>
@@ -581,7 +581,7 @@
 </script>
 
 <style>
-  .gh-legacy-banner { border-left: 3px solid var(--t-accent, #0d8c7e); padding: 12px 14px; font-size: var(--t-size-sm); }
+  .gh-url-warn { color: var(--t-warn, #9a6700); }
   .gh-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
   .gh-summary { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .gh-subhead { font-size: var(--t-size-sm); font-weight: 600; color: var(--t-fg-soft); margin: 4px 0 10px; }
