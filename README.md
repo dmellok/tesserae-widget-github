@@ -6,6 +6,7 @@ Bundle of 16 widgets:
 
 - **GitHub Core** (`github_core`), shared multi-account GitHub App & account manager (`/plugins/github_core/`). Supports 1-click GitHub App setup (Manifest flow), personal and multi-organization installations with automatic short-lived token minting, GitHub App User OAuth with automatic token refresh, and optional Personal Access Token fallback. No cell of its own; every other widget lets you pick which account to use.
 - **GitHub Inbox** (`github_inbox`), every open issue, pull request and discussion across the repos you own, grouped by repo or by kind, with repos to leave out picked from a list or excluded by pattern.
+- **GitHub Issue Queue** (`github_issue_queue`), open issues assigned to you and issues you opened (or unassigned vs assigned issues across an organization).
 - **GitHub Actions** (`github_actions`), CI run status for a repo's recent workflows. Leave Repos blank to scan the account's most recently pushed repos (capped by "Max repos to scan", default 10).
 - **GitHub Activity** (`github_activity`), commit / PR / issue activity feed.
 - **GitHub Activity Heatmap** (`github_activity_heatmap`), a year of contribution squares.

@@ -412,6 +412,7 @@ ALL_WIDGETS = [
     "github_commit_cadence",
     "github_contributions",
     "github_inbox",
+    "github_issue_queue",
     "github_pr_count",
     "github_pr_queue",
     "github_releases",
@@ -456,6 +457,7 @@ def test_pr_queue_actions_releases_surface_api_errors_instead_of_swallowing(core
         ("github_actions", {"account": acc["id"], "repos": "acme/api"}),
         ("github_releases", {"account": acc["id"], "repos": "acme/api"}),
         ("github_pr_queue", {"account": acc["id"]}),
+        ("github_issue_queue", {"account": acc["id"]}),
     ]:
         mod = _load_module(wid)
         out = mod.fetch(opts, {}, ctx={"data_dir": str(tmp_path / wid), "fresh": True})
@@ -1243,6 +1245,114 @@ def test_org_github_app_installation_works_across_org_and_user_widgets(
         ctx={"data_dir": str(tmp_path / "s2"), "fresh": True},
     )
     assert not streak_user.get("error") and streak_user["current_streak"] == 1
+
+
+def test_github_issue_queue_personal_org_and_org_user_modes(
+    core_env, monkeypatch, tmp_path, test_rsa_pem
+):
+    core, _, _ = core_env
+    pat_acc = core.create_account("Personal PAT", "ghp_issue_test_123456", username="alice")
+    org_app = core._upsert_app(name="Acme App", app_id="6100", pem=test_rsa_pem, slug="acme-app")
+
+    queries: list[str] = []
+
+    def fake_urlopen(req, timeout=15):
+        if "/app/installations?" in req.full_url:
+            return _FakeHTTPResp(
+                [
+                    {
+                        "id": 4100,
+                        "account": {"login": "acme-org", "type": "Organization"},
+                        "repository_selection": "all",
+                    }
+                ]
+            )
+        if "/app/installations/4100/access_tokens" in req.full_url:
+            return _FakeHTTPResp({"token": "ghs_issue_org_tok", "expires_at": "2099-01-01T00:00:00Z"})
+        if "/search/issues?" in req.full_url:
+            import urllib.parse
+
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(req.full_url).query)["q"][0]
+            queries.append(q)
+            if "no:assignee" in q and "-no:assignee" not in q:
+                return _FakeHTTPResp(
+                    {
+                        "total_count": 1,
+                        "items": [
+                            {
+                                "title": "Fix login timeout",
+                                "number": 42,
+                                "repository_url": "https://api.github.com/repos/acme-org/web",
+                                "created_at": "2026-11-10T00:00:00Z",
+                                "updated_at": "2026-11-21T00:00:00Z",
+                                "user": {"login": "bob"},
+                                "comments": 3,
+                                "labels": [{"name": "bug"}, {"name": "p1"}],
+                            }
+                        ],
+                    }
+                )
+            if "assignee:alice" in q and "-assignee:alice" not in q:
+                return _FakeHTTPResp(
+                    {
+                        "total_count": 1,
+                        "items": [
+                            {
+                                "title": "Add dark mode",
+                                "number": 7,
+                                "repository_url": "https://api.github.com/repos/alice/app",
+                                "created_at": "2026-11-18T00:00:00Z",
+                                "updated_at": "2026-11-20T00:00:00Z",
+                                "user": {"login": "alice"},
+                                "comments": 0,
+                                "labels": [{"name": "enhancement"}],
+                            }
+                        ],
+                    }
+                )
+            return _FakeHTTPResp({"total_count": 0, "items": []})
+        raise AssertionError(req.full_url)
+
+    monkeypatch.setattr(core.urllib.request, "urlopen", fake_urlopen)
+    org_acc = core.sync_app_installations(org_app["id"])[0]
+    mod = _load_module("github_issue_queue")
+
+    # 1) Personal account -> Assigned + Opened (excluding duplicates already assigned).
+    out_personal = mod.fetch(
+        {"account": pat_acc["id"]}, {}, ctx={"data_dir": str(tmp_path / "iq_p"), "fresh": True}
+    )
+    assert not out_personal.get("error")
+    assert len(out_personal["assigned"]) == 1
+    assert out_personal["assigned"][0]["labels"] == ["enhancement"]
+    assert "is:issue is:open assignee:alice" in queries
+    assert "is:issue is:open author:alice -assignee:alice" in queries
+
+    # 2) Organization App account (blank user) -> Unassigned vs Assigned across org.
+    out_org = mod.fetch(
+        {"account": org_acc["id"]}, {}, ctx={"data_dir": str(tmp_path / "iq_o"), "fresh": True}
+    )
+    assert not out_org.get("error")
+    assert out_org["assigned_label"] == "Unassigned"
+    assert out_org["opened_label"] == "Assigned"
+    assert out_org["assigned"][0]["number"] == 42
+    assert out_org["assigned"][0]["labels"] == ["bug", "p1"]
+    assert "is:issue is:open no:assignee org:acme-org" in queries
+    assert "is:issue is:open -no:assignee org:acme-org" in queries
+
+    # 3) Organization App account + explicit Username -> scoped to user inside that org.
+    out_org_user = mod.fetch(
+        {"account": org_acc["id"], "user": "alice"},
+        {},
+        ctx={"data_dir": str(tmp_path / "iq_ou"), "fresh": True},
+    )
+    assert not out_org_user.get("error")
+    assert "assigned_label" not in out_org_user
+    assert "is:issue is:open org:acme-org assignee:alice" in queries
+    assert "is:issue is:open org:acme-org author:alice -assignee:alice" in queries
+
+
+
+
 
 
 def test_github_actions_blank_repos_scans_most_recently_pushed_repos(core_env, monkeypatch, tmp_path):
