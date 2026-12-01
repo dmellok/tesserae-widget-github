@@ -126,6 +126,11 @@ export default function render(shadow, ctx) {
   assigned.sort((a, b) => Date.parse(a.created_at || 0) - Date.parse(b.created_at || 0));
   opened.sort((a, b) => Date.parse(a.created_at || 0) - Date.parse(b.created_at || 0));
 
+  // How many there are in all, which can be more than the rows fetched.
+  const total = (n, shown) => Math.max(Number.isFinite(Number(n)) ? Number(n) : 0, shown);
+  const assignedTotal = total(data.assigned_total, assigned.length);
+  const openedTotal = total(data.opened_total, opened.length);
+
   const assignedRows = assigned.map((it, i) => row(it, i, "var(--accent-1)")).join("");
   const openedRows = opened.map((it, i) => row(it, i, "var(--accent-3)")).join("");
 
@@ -234,11 +239,11 @@ export default function render(shadow, ctx) {
       <div class="w-title">
         <i class="ph-bold ph-record" style="color:var(--accent-3)"></i>
         <h3>Issue Queue</h3>
-        <span class="w-title-meta">${assigned.length} ${escapeHtml(assignedMeta)} · ${opened.length} ${escapeHtml(openedMeta)}</span>
+        <span class="w-title-meta">${assignedTotal} ${escapeHtml(assignedMeta)} · ${openedTotal} ${escapeHtml(openedMeta)}</span>
       </div>
       <div class="w-body list-body" style="gap:0">
-        ${assigned.length ? sectionHeader(assignedLabel, assigned.length) + assignedRows : ""}
-        ${opened.length ? sectionHeader(openedLabel, opened.length) + openedRows : ""}
+        ${assigned.length ? sectionHeader(assignedLabel, assignedTotal) + assignedRows : ""}
+        ${opened.length ? sectionHeader(openedLabel, openedTotal) + openedRows : ""}
       </div>
     </div>`;
 }
