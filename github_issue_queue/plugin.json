@@ -2,7 +2,7 @@
   "tesserae_compat": "1.x",
   "tesserae_min": "0.463.0",
   "name": "GitHub, Issue Queue",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "kind": "widget",
   "description": "Open issues assigned to you plus issues you opened, or unassigned and assigned issues across an organization. Each row carries an issue-age chip (muted → ochre → terracotta → plum as the issue ages), compact labels, and a comment-bubble chip showing discussion activity. Sections are sorted oldest-first so the stalest issue floats to the top.",
   "icon": "ph-record",

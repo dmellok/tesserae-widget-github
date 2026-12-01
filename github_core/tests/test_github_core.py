@@ -1255,6 +1255,7 @@ def test_github_issue_queue_personal_org_and_org_user_modes(
     org_app = core._upsert_app(name="Acme App", app_id="6100", pem=test_rsa_pem, slug="acme-app")
 
     queries: list[str] = []
+    orders: list[tuple[str, str]] = []
 
     def fake_urlopen(req, timeout=15):
         if "/app/installations?" in req.full_url:
@@ -1272,12 +1273,14 @@ def test_github_issue_queue_personal_org_and_org_user_modes(
         if "/search/issues?" in req.full_url:
             import urllib.parse
 
-            q = urllib.parse.parse_qs(urllib.parse.urlparse(req.full_url).query)["q"][0]
+            params = urllib.parse.parse_qs(urllib.parse.urlparse(req.full_url).query)
+            q = params["q"][0]
             queries.append(q)
+            orders.append((params.get("sort", [""])[0], params.get("order", [""])[0]))
             if "no:assignee" in q and "-no:assignee" not in q:
                 return _FakeHTTPResp(
                     {
-                        "total_count": 1,
+                        "total_count": 23,
                         "items": [
                             {
                                 "title": "Fix login timeout",
@@ -1337,6 +1340,9 @@ def test_github_issue_queue_personal_org_and_org_user_modes(
     assert out_org["assigned"][0]["number"] == 42
     assert out_org["assigned"][0]["labels"] == ["bug", "p1"]
     assert "is:issue is:open no:assignee org:acme-org" in queries
+    # The count is GitHub's total, not the rows fetched.
+    assert out_org["assigned_total"] == 23
+    assert out_org["opened_total"] == 0
     assert "is:issue is:open -no:assignee org:acme-org" in queries
 
     # 3) Organization App account + explicit Username -> scoped to user inside that org.
@@ -1349,6 +1355,19 @@ def test_github_issue_queue_personal_org_and_org_user_modes(
     assert "assigned_label" not in out_org_user
     assert "is:issue is:open org:acme-org assignee:alice" in queries
     assert "is:issue is:open org:acme-org author:alice -assignee:alice" in queries
+
+    # Every search asks GitHub for the oldest first.
+    assert orders and set(orders) == {("created", "asc")}
+
+    # A Username that is not a login never reaches the search.
+    before = len(queries)
+    out_bad = mod.fetch(
+        {"account": pat_acc["id"], "user": "alice repo:acme/secret"},
+        {},
+        ctx={"data_dir": str(tmp_path / "iq_bad"), "fresh": True},
+    )
+    assert "not a GitHub username" in out_bad["error"]
+    assert len(queries) == before
 
 
 
